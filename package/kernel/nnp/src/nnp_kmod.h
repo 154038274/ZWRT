@@ -752,6 +752,9 @@ struct nnp_kmod_priv {
 	bool fttr_onu_mask_set;
 	u32  fttr_onu_mask;
 	u8   fttr_roam_gen4;
+	u16  fttr_onu_gem[32];
+	atomic64_t fttr_hp_drops;
+	atomic64_t fttr_hp_fanout;
 #define NNP_FTTR_FDB_MAX 128U
 	struct {
 		bool active;

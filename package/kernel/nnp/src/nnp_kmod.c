@@ -82,10 +82,22 @@ static void nnp_l2b_h_q5_igmp_tap(struct nnp_kmod_priv *vpriv,
 				  struct net_device *rx_dev,
 				  const struct sk_buff *skb);
 static void nnp_kmod_seed_tnl_rss_locked(struct nnp_kmod_priv *vpriv);
+#define NNP_FTTR_CB_MAGIC	0x46545000U
+#define NNP_FTTR_CB_MAGIC_MASK	0xfffff000U
+#define NNP_FTTR_NO_GEM		0x0fffU
+
 static void nnp_fttr_learn_rx(struct nnp_kmod_priv *vpriv, const u8 *smac,
 			      u16 vid12, u16 gem16);
 static u16 nnp_fttr_lookup_tx_gem(struct nnp_kmod_priv *vpriv, const u8 *dmac,
 				  u16 vid12);
+static u16 nnp_fttr_lookup_sa_gem(struct nnp_kmod_priv *vpriv, const u8 *smac,
+				  u16 vid12);
+static u32 nnp_fttr_peer_onu_mask(struct nnp_kmod_priv *vpriv, u8 src_onu,
+				  u16 in_gem, u16 peer_gems[32]);
+static void nnp_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gem16);
+static u16 nnp_fttr_skb_take_ingress(struct sk_buff *skb,
+				     const struct net_device *ndev);
+static inline u8 nnp_fttr_gem_to_onu_id(u16 gem16);
 static void nnp_fttr_fdb_evict_mac(struct nnp_kmod_priv *vpriv, const u8 *mac,
 				   u16 vid12);
 static int nnp_fttr_up_hw_sync_locked(struct nnp_kmod_priv *vpriv);
@@ -1211,6 +1223,9 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 													skb->data + ETH_ALEN,
 													inner_vid12,
 													in_gem16);
+												nnp_fttr_skb_mark_ingress(
+													skb,
+													in_gem16);
 												rx_dev = cdev;
 											}
 										}
@@ -1220,6 +1235,29 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 										gs->runt_drops++;
 										goto repost_rx_buf;
 									}
+								} else if (unlikely(m3 == 0x46545232U &&
+										    rx_dev == READ_ONCE(priv->companion_fttr_ndev) &&
+										    skb->len >= ETH_HLEN)) {
+									u16 inner_vid12 = 0U;
+									u16 sa_gem;
+
+									if (skb->len >= ETH_HLEN + 4U) {
+										u16 itpid = get_unaligned_be16(
+											skb->data + 2U * ETH_ALEN);
+
+										if (itpid == ETH_P_8021Q ||
+										    itpid == ETH_P_8021AD)
+											inner_vid12 = get_unaligned_be16(
+												skb->data + 2U * ETH_ALEN + 2U) &
+												0x0fffU;
+									}
+									sa_gem = nnp_fttr_lookup_sa_gem(
+										vpriv,
+										skb->data + ETH_ALEN,
+										inner_vid12);
+									nnp_fttr_skb_mark_ingress(
+										skb,
+										sa_gem ? sa_gem : NNP_FTTR_NO_GEM);
 								}
 								if (unlikely(rx_dev == READ_ONCE(priv->pon_ndev) &&
 									     nnp_pon_should_drop_bcast_echo(priv, skb))) {
@@ -1529,8 +1567,10 @@ static inline void nnp_idm_cpu_tx_flush(struct nnp_priv *priv)
 	}
 }
 
-static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
-					   struct net_device *ndev)
+static netdev_tx_t nnp_xmit_one_linear_skb_tci(struct sk_buff *skb,
+					       struct net_device *ndev,
+					       bool has_forced_tci,
+					       u16 forced_tci)
 {
 	struct nnp_netdev_priv *np = netdev_priv(ndev);
 	struct nnp_priv *priv = np->core;
@@ -1596,20 +1636,27 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 			u16 tx_tci = 0U;
 
 			if (np->companion_tpid == 0x0702U) {
-				u16 out_vid12 = 0U;
+				if (has_forced_tci) {
+					tx_tci = forced_tci;
+				} else {
+					u16 out_vid12 = 0U;
 
-				if (skb->len >= ETH_HLEN + 4U) {
-					u16 otpid = get_unaligned_be16(
-						skb->data + 2U * ETH_ALEN);
+					if (skb_vlan_tag_present(skb)) {
+						out_vid12 = skb_vlan_tag_get_id(skb) &
+							    0x0fffU;
+					} else if (skb->len >= ETH_HLEN + 4U) {
+						u16 otpid = get_unaligned_be16(
+							skb->data + 2U * ETH_ALEN);
 
-					if (otpid == ETH_P_8021Q ||
-					    otpid == ETH_P_8021AD)
-						out_vid12 = get_unaligned_be16(
-							skb->data + 2U * ETH_ALEN + 2U) &
-							0x0fffU;
+						if (otpid == ETH_P_8021Q ||
+						    otpid == ETH_P_8021AD)
+							out_vid12 = get_unaligned_be16(
+								skb->data + 2U * ETH_ALEN + 2U) &
+								0x0fffU;
+					}
+					tx_tci = nnp_fttr_lookup_tx_gem(vpriv, skb->data,
+									out_vid12);
 				}
-				tx_tci = nnp_fttr_lookup_tx_gem(vpriv, skb->data,
-								out_vid12);
 			}
 			if (skb_cow_head(skb, 4U)) {
 				dev_kfree_skb_any(skb);
@@ -1702,6 +1749,135 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 		nnp_idm_cpu_tx_flush_locked(priv);
 	spin_unlock_bh(&priv->tx_lock);
 	return NETDEV_TX_OK;
+}
+
+static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
+					   struct net_device *ndev)
+{
+	struct nnp_netdev_priv *np = netdev_priv(ndev);
+
+	/* Split-horizon guard for FTTR bridge hairpin (fttr0 -> br-lan -> fttr0):
+	 * Shared broadcast GEM 0x0ffe delivers downstream to every ONU on the
+	 * PON splitter including the originating ONU, which poisons the slave's
+	 * bridge FDB, triggers 802.2 XID L2-Update roam kicks, and breaks
+	 * IPv6 DAD / IPv4 ACD. Drop same-ONU reflections and replicate
+	 * broadcast/multicast/unknown-unicast only to peer ONUs' unicast GEMs.
+	 */
+	if (unlikely(np->companion_tpid == 0x0702U &&
+		     skb->skb_iif == ndev->ifindex)) {
+		struct nnp_kmod_priv *vpriv = nnp_from_base(np->core);
+		u16 out_vid12 = 0U, in_gem, dst_gem;
+		bool local_routed_sa = false;
+
+		if (skb->len < ETH_HLEN || skb_linearize(skb)) {
+			dev_kfree_skb_any(skb);
+			return NETDEV_TX_OK;
+		}
+		/* L3-routed frames (e.g. Hairpin NAT or inter-VLAN routing)
+		 * preserve skb_iif=fttr0 across br_pass_frame_up(), but
+		 * rewrite SMAC to the local router/bridge address.
+		 */
+		if (ether_addr_equal(skb->data + ETH_ALEN, ndev->dev_addr)) {
+			local_routed_sa = true;
+		} else {
+			struct net_device *br;
+
+			rcu_read_lock();
+			br = netdev_master_upper_dev_get_rcu(ndev);
+			if (br && ether_addr_equal(skb->data + ETH_ALEN,
+						   br->dev_addr))
+				local_routed_sa = true;
+			rcu_read_unlock();
+		}
+		if (local_routed_sa) {
+			(void)nnp_fttr_skb_take_ingress(skb, ndev);
+			return nnp_xmit_one_linear_skb_tci(skb, ndev, false,
+							   0U);
+		}
+		if (skb_vlan_tag_present(skb)) {
+			out_vid12 = skb_vlan_tag_get_id(skb) & 0x0fffU;
+		} else if (skb->len >= ETH_HLEN + 4U) {
+			u16 otpid = get_unaligned_be16(skb->data + 2U * ETH_ALEN);
+
+			if (otpid == ETH_P_8021Q || otpid == ETH_P_8021AD)
+				out_vid12 = get_unaligned_be16(
+					skb->data + 2U * ETH_ALEN + 2U) &
+					0x0fffU;
+		}
+		in_gem = nnp_fttr_skb_take_ingress(skb, ndev);
+		if (!in_gem && is_valid_ether_addr(skb->data + ETH_ALEN))
+			in_gem = nnp_fttr_lookup_sa_gem(vpriv,
+							skb->data + ETH_ALEN,
+							out_vid12);
+		if (!in_gem)
+			in_gem = NNP_FTTR_NO_GEM;
+
+		if (!READ_ONCE(vpriv->fttr_hairpin_en) ||
+		    in_gem == NNP_FTTR_NO_GEM) {
+			atomic64_inc(&vpriv->fttr_hp_drops);
+			dev_kfree_skb_any(skb);
+			return NETDEV_TX_OK;
+		}
+
+		dst_gem = nnp_fttr_lookup_tx_gem(vpriv, skb->data, out_vid12);
+		if (dst_gem == in_gem) {
+			atomic64_inc(&vpriv->fttr_hp_drops);
+			dev_kfree_skb_any(skb);
+			return NETDEV_TX_OK;
+		}
+
+		if (dst_gem == NNP_NNP_FTTR_BC_GEM_ID) {
+			u16 peer_gems[32];
+			u8 src_onu = nnp_fttr_gem_to_onu_id(in_gem);
+			u32 peers = nnp_fttr_peer_onu_mask(vpriv, src_onu,
+							   in_gem, peer_gems);
+			bool sent_any = false;
+
+			if (!peers) {
+				atomic64_inc(&vpriv->fttr_hp_drops);
+				dev_kfree_skb_any(skb);
+				return NETDEV_TX_OK;
+			}
+			while (peers) {
+				unsigned int bit = __ffs(peers);
+				u16 pgem = peer_gems[bit];
+
+				peers &= ~BIT(bit);
+				if (peers) {
+					struct sk_buff *cskb;
+
+					cskb = skb_copy_expand(skb, 4U, 0U,
+							       GFP_ATOMIC);
+					if (!cskb)
+						continue;
+					atomic64_inc(&vpriv->fttr_hp_fanout);
+					if (nnp_xmit_one_linear_skb_tci(
+						    cskb, ndev, true, pgem) !=
+					    NETDEV_TX_OK)
+						dev_kfree_skb_any(cskb);
+					else
+						sent_any = true;
+				} else {
+					netdev_tx_t ret;
+
+					atomic64_inc(&vpriv->fttr_hp_fanout);
+					ret = nnp_xmit_one_linear_skb_tci(
+						skb, ndev, true, pgem);
+					if (sent_any && ret != NETDEV_TX_OK) {
+						dev_kfree_skb_any(skb);
+						return NETDEV_TX_OK;
+					}
+					return ret;
+				}
+			}
+			dev_kfree_skb_any(skb);
+			return NETDEV_TX_OK;
+		}
+
+		return nnp_xmit_one_linear_skb_tci(skb, ndev, true, dst_gem);
+	}
+
+	return nnp_xmit_one_linear_skb_tci(skb, ndev, false, 0U);
 }
 
 u16 nnp_idm_tx_submit_soe_batch(struct nnp_kmod_priv *vpriv,
@@ -5934,7 +6110,7 @@ static int nnp_dbg_fttr_fdb_show(struct seq_file *m, void *unused)
 			hw_cnt++;
 	}
 	seq_printf(m,
-		   "comp_port=%u own_xmac=%u comp_xmac=%u comp_hw_port=%u link_up=%u up_hw_req=%u up_hw_active=%u hairpin=%u onu_mask=0x%08x roam_gen=%u active=%u hw_installed=%u\n",
+		   "comp_port=%u own_xmac=%u comp_xmac=%u comp_hw_port=%u link_up=%u up_hw_req=%u up_hw_active=%u hairpin=%u onu_mask=0x%08x roam_gen=%u active=%u hw_installed=%u hp_drops=%lld hp_fanout=%lld\n",
 		   priv->companion_port ? 1U : 0U,
 		   priv->comp_own_xmac ? 1U : 0U,
 		   priv->comp_xmac_idx,
@@ -5945,7 +6121,9 @@ static int nnp_dbg_fttr_fdb_show(struct seq_file *m, void *unused)
 		   READ_ONCE(vpriv->fttr_hairpin_en) ? 1U : 0U,
 		   READ_ONCE(vpriv->fttr_onu_mask),
 		   READ_ONCE(vpriv->fttr_roam_gen4),
-		   active_cnt, hw_cnt);
+		   active_cnt, hw_cnt,
+		   (long long)atomic64_read(&vpriv->fttr_hp_drops),
+		   (long long)atomic64_read(&vpriv->fttr_hp_fanout));
 	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
 		unsigned long age_ms;
 
@@ -6554,6 +6732,38 @@ static int nnp_map_pon_hw_if_available(struct nnp_kmod_priv *vpriv)
 	return 0;
 }
 
+static void nnp_fttr_skb_mark_ingress(struct sk_buff *skb, u16 gem16)
+{
+	u32 *slot;
+
+	BUILD_BUG_ON(sizeof(skb->cb) < sizeof(u32));
+	if (!skb ||
+	    !((gem16 >= 0x0100U && gem16 < 0x0ffdU) ||
+	      gem16 == NNP_FTTR_NO_GEM))
+		return;
+	slot = (u32 *)&skb->cb[sizeof(skb->cb) - sizeof(u32)];
+	*slot = NNP_FTTR_CB_MAGIC | (gem16 & 0x0fffU);
+}
+
+static u16 nnp_fttr_skb_take_ingress(struct sk_buff *skb,
+				     const struct net_device *ndev)
+{
+	u32 *slot;
+	u32 val;
+	u16 gem;
+
+	if (likely(skb->skb_iif != ndev->ifindex))
+		return 0U;
+	slot = (u32 *)&skb->cb[sizeof(skb->cb) - sizeof(u32)];
+	val = *slot;
+	if ((val & NNP_FTTR_CB_MAGIC_MASK) != NNP_FTTR_CB_MAGIC)
+		return 0U;
+	*slot = 0U;
+	gem = (u16)(val & 0x0fffU);
+	return ((gem >= 0x0100U && gem < 0x0ffdU) ||
+		gem == NNP_FTTR_NO_GEM) ? gem : 0U;
+}
+
 static inline u8 nnp_fttr_gem_to_onu_id(u16 gem16)
 {
 	if (gem16 >= 0x0100U && gem16 < 0x0120U)
@@ -6585,6 +6795,8 @@ static void nnp_fttr_learn_rx(struct nnp_kmod_priv *vpriv, const u8 *smac,
 	onu_id = nnp_fttr_gem_to_onu_id(gem16);
 
 	spin_lock_irqsave(&vpriv->fttr_fdb_lock, flags);
+	if (onu_id < 32U)
+		vpriv->fttr_onu_gem[onu_id] = gem16;
 	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
 		if (!vpriv->fttr_fdb[i].active) {
 			if (free_idx < 0)
@@ -6656,6 +6868,68 @@ static u16 nnp_fttr_lookup_tx_gem(struct nnp_kmod_priv *vpriv, const u8 *dmac,
 	}
 	spin_unlock_irqrestore(&vpriv->fttr_fdb_lock, flags);
 	return gem ? gem : NNP_NNP_FTTR_BC_GEM_ID;
+}
+
+static u16 nnp_fttr_lookup_sa_gem(struct nnp_kmod_priv *vpriv, const u8 *smac,
+				  u16 vid12)
+{
+	unsigned long flags;
+	unsigned int i;
+	u16 exact_gem = 0U, fallback_gem = 0U;
+
+	if (!vpriv || !smac || !is_valid_ether_addr(smac))
+		return 0U;
+	vid12 &= 0x0fffU;
+
+	spin_lock_irqsave(&vpriv->fttr_fdb_lock, flags);
+	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
+		if (!vpriv->fttr_fdb[i].active ||
+		    vpriv->fttr_fdb[i].del_pending ||
+		    !ether_addr_equal(vpriv->fttr_fdb[i].mac, smac))
+			continue;
+		if (vpriv->fttr_fdb[i].vid12 == vid12) {
+			exact_gem = vpriv->fttr_fdb[i].gem16;
+			break;
+		}
+		if (vid12 != 0U && vpriv->fttr_fdb[i].vid12 == 0U &&
+		    !fallback_gem)
+			fallback_gem = vpriv->fttr_fdb[i].gem16;
+	}
+	spin_unlock_irqrestore(&vpriv->fttr_fdb_lock, flags);
+	return exact_gem ? exact_gem : fallback_gem;
+}
+
+static u32 nnp_fttr_peer_onu_mask(struct nnp_kmod_priv *vpriv, u8 src_onu,
+				  u16 in_gem, u16 peer_gems[32])
+{
+	unsigned long flags;
+	u32 fdb_mask = 0U, raw_peers, peers = 0U;
+	unsigned int i, b;
+
+	spin_lock_irqsave(&vpriv->fttr_fdb_lock, flags);
+	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
+		if (vpriv->fttr_fdb[i].active &&
+		    !vpriv->fttr_fdb[i].del_pending &&
+		    vpriv->fttr_fdb[i].onu_id < 32U)
+			fdb_mask |= BIT(vpriv->fttr_fdb[i].onu_id);
+	}
+	raw_peers = READ_ONCE(vpriv->fttr_onu_mask_set) ?
+		    READ_ONCE(vpriv->fttr_onu_mask) : fdb_mask;
+	for (b = 0U; b < 32U; ++b) {
+		u16 pgem;
+
+		peer_gems[b] = 0U;
+		if (!(raw_peers & BIT(b)) || b == src_onu)
+			continue;
+		pgem = vpriv->fttr_onu_gem[b] ?
+		       vpriv->fttr_onu_gem[b] : (u16)(0x0100U | b);
+		if (pgem == in_gem)
+			continue;
+		peer_gems[b] = pgem;
+		peers |= BIT(b);
+	}
+	spin_unlock_irqrestore(&vpriv->fttr_fdb_lock, flags);
+	return peers;
 }
 
 static void nnp_fttr_fdb_evict_mac(struct nnp_kmod_priv *vpriv, const u8 *mac,
@@ -6747,6 +7021,10 @@ static void nnp_fttr_flush_onu_async(struct nnp_kmod_priv *vpriv, u8 onu_id)
 	bool need_sync = false;
 
 	spin_lock_irqsave(&vpriv->fttr_fdb_lock, flags);
+	if (onu_id == 0xffU)
+		memset(vpriv->fttr_onu_gem, 0, sizeof(vpriv->fttr_onu_gem));
+	else if (onu_id < 32U)
+		vpriv->fttr_onu_gem[onu_id] = 0U;
 	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
 		if (!vpriv->fttr_fdb[i].active)
 			continue;
@@ -6919,9 +7197,13 @@ static int nnp_fttr_up_hw_sync_locked(struct nnp_kmod_priv *vpriv)
 			drv, NNP_NNP_FTTR_UNI_PORT, false, 0U);
 		return rc;
 	}
+	/* Keep FTTR UNI 56 hardware hairpin at DROP_OR_ISOLATE (0): PPU
+	 * same-port hit then punts to CPU Q0 with unambiguous FTR2 metadata on
+	 * both ZX279132 and ZX279133 so fttr0 TX enforces per-ONU split-horizon
+	 * (in_gem != dst_gem and peer-only broadcast fanout).
+	 */
 	(void)nnp_drv_set_port_hairpin_mode(
-		drv, NNP_NNP_FTTR_UNI_PORT,
-		READ_ONCE(vpriv->fttr_hairpin_en) ? 2U : 0U);
+		drv, NNP_NNP_FTTR_UNI_PORT, NNP_NNP_HAIRPIN_DROP_OR_ISOLATE);
 	WRITE_ONCE(vpriv->fttr_up_hw_active, true);
 	nnp_kmod_sync_l2_bridge_ports_locked(vpriv);
 
@@ -7007,7 +7289,8 @@ static ssize_t fttr_hairpin_store(struct device *dev,
 	if (READ_ONCE(vpriv->fttr_up_hw_active) &&
 	    vpriv->v2_drv && vpriv->v2_drv->fw_loaded)
 		(void)nnp_drv_set_port_hairpin_mode(
-			vpriv->v2_drv, NNP_NNP_FTTR_UNI_PORT, val ? 2U : 0U);
+			vpriv->v2_drv, NNP_NNP_FTTR_UNI_PORT,
+			NNP_NNP_HAIRPIN_DROP_OR_ISOLATE);
 	mutex_unlock(&vpriv->base.datapath_lock);
 	return (ssize_t)count;
 }
@@ -10450,9 +10733,11 @@ static int nnp_switchdev_blocking_event(struct notifier_block *nb,
 			vpriv->v2_drv, hw_port, iso, iso ? 1U : 0U);
 	}
 	if (attr->u.brport_flags.mask & BR_HAIRPIN_MODE) {
-		u8 hm = (attr->u.brport_flags.val & BR_HAIRPIN_MODE) ?
-			NNP_NNP_HAIRPIN_HW_FORWARD :
-			NNP_NNP_HAIRPIN_DROP_OR_ISOLATE;
+		u8 hm = (hw_port == NNP_NNP_FTTR_UNI_PORT) ?
+			NNP_NNP_HAIRPIN_DROP_OR_ISOLATE :
+			((attr->u.brport_flags.val & BR_HAIRPIN_MODE) ?
+			 NNP_NNP_HAIRPIN_HW_FORWARD :
+			 NNP_NNP_HAIRPIN_DROP_OR_ISOLATE);
 
 		(void)nnp_drv_set_port_hairpin_mode(
 			vpriv->v2_drv, hw_port, hm);
